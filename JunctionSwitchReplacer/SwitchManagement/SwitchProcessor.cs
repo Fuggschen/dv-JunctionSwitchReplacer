@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
+using HarmonyLib;
+
 using JunctionSwitchReplacer.Components;
 using JunctionSwitchReplacer.Core;
 
@@ -109,17 +111,27 @@ namespace JunctionSwitchReplacer.SwitchManagement
                 var nearbyRenderers = FindSwitchRenderersNearPosition(visualSwitch.transform.position);
 
                 bool anyModified = false;
+                MeshRenderer closestModified = null;
+                float closestDistance = float.MaxValue;
 
                 foreach (var meshRenderer in nearbyRenderers)
                 {
                     if (ApplyCustomMeshReplacement(meshRenderer.transform))
                     {
                         anyModified = true;
+
+                        float distance = Vector3.Distance(visualSwitch.transform.position, meshRenderer.transform.position);
+                        if (distance < closestDistance)
+                        {
+                            closestDistance = distance;
+                            closestModified = meshRenderer;
+                        }
                     }
                 }
 
                 if (anyModified)
                 {
+                    FitHitboxToMesh(visualSwitch, closestModified);
                     modifiedSwitches.Add(switchId);
                     return true;
                 }
@@ -173,10 +185,13 @@ namespace JunctionSwitchReplacer.SwitchManagement
                     }
                 }
 
+                int restoredHitboxes = RestoreAllHitboxes();
+
                 modifiedSwitches.Clear();
                 modelManager.ClearCache();
 
                 mod.Logger.Log($"Restored {restoredCount} switches to original state");
+                mod.Logger.Log($"Restored {restoredHitboxes} switch hitboxes to original size");
             }
             catch (Exception ex)
             {
@@ -258,6 +273,12 @@ namespace JunctionSwitchReplacer.SwitchManagement
             var components = visualSwitch.GetComponents<Component>();
             mod.Logger.Log($"Main object components: {string.Join(", ", components.Select(c => c.GetType().Name))}");
 
+            foreach (var collider in visualSwitch.GetComponents<Collider>())
+            {
+                string shape = collider is BoxCollider box ? $"center {box.center}, size {box.size}" : $"bounds {collider.bounds.size}";
+                mod.Logger.Log($"  Collider {collider.GetType().Name}: {shape}, isTrigger {collider.isTrigger}, layer {LayerMask.LayerToName(collider.gameObject.layer)}");
+            }
+
             // Recursively log all children with their components
             LogTransformHierarchy(visualSwitch.transform, 0, 3); // Max depth 3
         }
@@ -284,6 +305,130 @@ namespace JunctionSwitchReplacer.SwitchManagement
             {
                 LogTransformHierarchy(transform.GetChild(i), depth + 1, maxDepth);
             }
+        }
+
+        // The CommsRadio switch mode only targets colliders on the VisualSwitch GameObject itself
+        // (JunctionSwitcherManager uses collider.GetComponent<JunctionSwitchRemoteControllable>()).
+        private void FitHitboxToMesh(VisualSwitch visualSwitch, MeshRenderer meshRenderer)
+        {
+            var mesh = meshRenderer?.GetComponent<MeshFilter>()?.sharedMesh;
+            if (mesh == null) return;
+
+            var original = visualSwitch.GetComponent<OriginalHitboxReference>();
+            if (original == null)
+            {
+                original = visualSwitch.gameObject.AddComponent<OriginalHitboxReference>();
+
+                var existingBoxes = visualSwitch.GetComponents<BoxCollider>();
+                original.originalCenters = existingBoxes.Select(c => c.center).ToArray();
+                original.originalSizes = existingBoxes.Select(c => c.size).ToArray();
+
+                var otherColliders = visualSwitch.GetComponents<Collider>().Where(c => !(c is BoxCollider)).ToArray();
+                if (otherColliders.Length > 0)
+                {
+                    ReplaceWithBoxCollider(visualSwitch, original, otherColliders);
+                }
+            }
+
+            var boxColliders = visualSwitch.GetComponents<BoxCollider>();
+            if (boxColliders.Length == 0) return;
+
+            Transform colliderTransform = visualSwitch.transform;
+            Bounds meshBounds = mesh.bounds;
+            Vector3 min = meshBounds.min;
+            Vector3 max = meshBounds.max;
+            Bounds localBounds = default;
+
+            for (int i = 0; i < 8; i++)
+            {
+                var corner = new Vector3(
+                    (i & 1) == 0 ? min.x : max.x,
+                    (i & 2) == 0 ? min.y : max.y,
+                    (i & 4) == 0 ? min.z : max.z);
+                Vector3 local = colliderTransform.InverseTransformPoint(meshRenderer.transform.TransformPoint(corner));
+
+                if (i == 0) localBounds = new Bounds(local, Vector3.zero);
+                else localBounds.Encapsulate(local);
+            }
+
+            foreach (var box in boxColliders)
+            {
+                box.center = localBounds.center;
+                box.size = localBounds.size;
+            }
+        }
+
+        private static readonly AccessTools.FieldRef<VisualSwitch, Collider[]> ButtonColliders =
+            AccessTools.FieldRefAccess<VisualSwitch, Collider[]>("buttonColliders");
+
+        // VisualSwitch toggles its buttonColliders on and off, so the added box takes the replaced collider's slot there.
+        private void ReplaceWithBoxCollider(VisualSwitch visualSwitch, OriginalHitboxReference original, Collider[] colliders)
+        {
+            var box = visualSwitch.gameObject.AddComponent<BoxCollider>();
+            box.isTrigger = colliders[0].isTrigger;
+            box.sharedMaterial = colliders[0].sharedMaterial;
+            box.enabled = colliders.Any(c => c.enabled);
+
+            foreach (var collider in colliders)
+            {
+                collider.enabled = false;
+            }
+
+            SwapButtonCollider(visualSwitch, colliders, box);
+
+            original.replacedColliders = colliders;
+            original.addedBox = box;
+        }
+
+        private static void SwapButtonCollider(VisualSwitch visualSwitch, Collider[] from, Collider to)
+        {
+            var buttonColliders = ButtonColliders(visualSwitch);
+            if (buttonColliders == null) return;
+
+            for (int i = 0; i < buttonColliders.Length; i++)
+            {
+                if (Array.IndexOf(from, buttonColliders[i]) >= 0)
+                {
+                    buttonColliders[i] = to;
+                }
+            }
+        }
+
+        private int RestoreAllHitboxes()
+        {
+            int restored = 0;
+
+            foreach (var original in UnityEngine.Object.FindObjectsOfType<OriginalHitboxReference>())
+            {
+                if (original.addedBox != null && original.replacedColliders != null)
+                {
+                    var visualSwitch = original.GetComponent<VisualSwitch>();
+                    bool wasEnabled = original.addedBox.enabled;
+
+                    foreach (var collider in original.replacedColliders)
+                    {
+                        if (collider == null) continue;
+                        collider.enabled = wasEnabled;
+                        if (visualSwitch != null) SwapButtonCollider(visualSwitch, new Collider[] { original.addedBox }, collider);
+                    }
+
+                    UnityEngine.Object.DestroyImmediate(original.addedBox);
+                }
+
+                var boxColliders = original.GetComponents<BoxCollider>();
+                int count = Math.Min(boxColliders.Length, original.originalSizes?.Length ?? 0);
+
+                for (int i = 0; i < count; i++)
+                {
+                    boxColliders[i].center = original.originalCenters[i];
+                    boxColliders[i].size = original.originalSizes[i];
+                }
+
+                restored++;
+                UnityEngine.Object.DestroyImmediate(original);
+            }
+
+            return restored;
         }
 
         private List<MeshRenderer> FindSwitchRenderersNearPosition(Vector3 position)
