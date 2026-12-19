@@ -8,5 +8,6 @@
   "AssemblyName": "JunctionSwitchReplacer.dll",
   "EntryMethod": "JunctionSwitchReplacer.Main.Load",
   "HomePage": "https://www.nexusmods.com/derailvalley/mods/1229",
-  "Repository": "https://raw.githubusercontent.com/Fuggschen/dv-JunctionSwitchReplacer/refs/heads/main/Resources/repository.json"
+  "Repository": "https://raw.githubusercontent.com/Fuggschen/dv-JunctionSwitchReplacer/refs/heads/main/Resources/repository.json",
+  "MultiplayerCompatibility": "Client"
 }
